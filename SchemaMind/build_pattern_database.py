@@ -1,33 +1,14 @@
-import os
-import json
-import numpy as np
-from time import sleep
+"""Offline PHCM correction, validated pattern distillation and static SRSP-KB construction."""
+import argparse
+from pathlib import Path
 
+from embedding import CodeBERTEncoder
+from utils.contracts import (LABELS, SCHEMA_VERSION, validate_labels,
+                             pattern_description, source_hash, validate_vector)
+from utils.corpus import read_samples, write_json
+from utils.tools_session import Detector
 
-try:
-    from utils.tools_session import Detector
-except ModuleNotFoundError:
-    import sys
-
-    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-    from utils.tools_session import Detector
-from embedding import get_embedding_for_single_text
-
-CORPUS_BASE_DIR = r""
-CORPUS_CONFIG = {
-    "positive/single_RE": {"Reentrancy": "yes", "Timestamp Dependency": "no", "Integer Overflow/Underflow": "no"},
-    "positive/single_TP": {"Reentrancy": "no", "Timestamp Dependency": "yes", "Integer Overflow/Underflow": "no"},
-    "positive/single_OF": {"Reentrancy": "no", "Timestamp Dependency": "no", "Integer Overflow/Underflow": "yes"},
-    "positive/multi_RE_TP": {"Reentrancy": "yes", "Timestamp Dependency": "yes", "Integer Overflow/Underflow": "no"},
-    "positive/multi_RE_OF": {"Reentrancy": "yes", "Timestamp Dependency": "no", "Integer Overflow/Underflow": "yes"},
-    "positive/multi_TP_OF": {"Reentrancy": "no", "Timestamp Dependency": "yes", "Integer Overflow/Underflow": "yes"},
-    "positive/multi_RE_TP_OF": {"Reentrancy": "yes", "Timestamp Dependency": "yes",
-                                "Integer Overflow/Underflow": "yes"},
-    "negative/none": {"Reentrancy": "no", "Timestamp Dependency": "no", "Integer Overflow/Underflow": "no"}
-}
-OUTPUT_DB_PATH = r""
-RETHINK_LIMIT = a
-
+RETHINK_LIMIT = 4  # Initial judgment is separate: one soft + up to three hard rethinks.
 
 MULTI_LABEL_DETECTION_PROMPT = """
 You are a smart contract vulnerability detector. For the following code, please determine if it contains EACH of the listed vulnerabilities: "Reentrancy", "Timestamp Dependency", "Integer Overflow/Underflow".
@@ -69,10 +50,10 @@ IMPORTANT: Your response MUST strictly follow the original JSON format with thre
 Your new JSON response:
 """
 HARD_RETHINK_FP_TEMPLATE = """
-Your previous analysis was incorrect. You incorrectly identified a vulnerability in this safe code.
+Your previous analysis was incorrect. You incorrectly identified {possible_labels_str}. Reassess these labels; other vulnerabilities may still be present.
 The code may be actually SAFE from the vulnerability you identified.
 Hint: {specific_hint_str}
-IMPORTANT: Your response MUST strictly follow the original JSON format with three keys: "Reentrancy", "Timestamp Dependency", and "Integer Overflow/Underflow", and their values must be "yes" or "no". Confirm why it is safe.
+IMPORTANT: Your response MUST strictly follow the original JSON format with three keys: "Reentrancy", "Timestamp Dependency", and "Integer Overflow/Underflow", and their values must be "yes" or "no". Re-evaluate each vulnerability independently.
 --- CODE TO ANALYZE ---
 {code_snippet}
 -----------------------
@@ -81,14 +62,14 @@ Your new JSON response:
 
 FORCED_VULNERABLE_DISTILLATION_TEMPLATE = """
 You are a world-class smart contract security expert. The following Solidity code snippet IS VULNERABLE to **{vulnerability_name}**.
-Your task is to distill the core FLAW into a structured "Vulnerability Pattern". IMPORTANT: Your "vulnerability_pattern_description" MUST be concise, under 80 words.
+Your task is to distill the core FLAW into a structured "Vulnerability Pattern". IMPORTANT: Your "vulnerability_pattern_description" MUST be concise, at most 80 words.
 Please respond ONLY with a JSON object in the format: {{"vulnerability_name": "{vulnerability_name}", "pattern_type": "vulnerable", "vulnerability_pattern_description": "...", "trigger_condition": "...", "fix_pattern": "..."}}
 --- VULNERABLE CODE TO ANALYZE ({vulnerability_name}) ---
 {code_snippet}
 """
 FORCED_SAFE_DISTILLATION_PROMPT = """
 You are a world-class smart contract security expert. The following Solidity code snippet IS SAFE from Reentrancy, Timestamp Dependency, and Integer Overflow/Underflow.
-Your task is to distill the core SAFE PRACTICE into a structured "Safety Pattern". IMPORTANT: Your "safety_pattern_description" MUST be concise, under 80 words.
+Your task is to distill the core SAFE PRACTICE into a structured "Safety Pattern". IMPORTANT: Your "safety_pattern_description" MUST be concise, at most 80 words.
 Please respond ONLY with a JSON object in the format: {{"vulnerability_name": "none", "pattern_type": "safe", "safety_pattern_description": "...", "mitigation_factor": "...", "guideline": "..."}}
 --- SAFE CODE TO ANALYZE ---
 {code_snippet}
@@ -117,148 +98,147 @@ HINT_MAPPING_V6 = {
 
 
 def is_prediction_correct(prediction_json, ground_truth_dict):
-    if not isinstance(prediction_json, dict) or not all(
-        key in prediction_json for key in ground_truth_dict): return False
-    return all(prediction_json[key] == value for key, value in ground_truth_dict.items())
+    try:
+        return validate_labels(prediction_json) == validate_labels(ground_truth_dict)
+    except ValueError:
+        return False
 
 
 def determine_error_and_generate_hints(ground_truth, prediction, hint_level='soft'):
-    prediction = prediction if isinstance(prediction, dict) else {}
-
-    missed_vulns = [k for k, v in ground_truth.items() if v == "yes" and prediction.get(k) != "yes"]
-    wrongly_found_vulns = [k for k, v in ground_truth.items() if v == "no" and prediction.get(k) == "yes"]
-
-    if wrongly_found_vulns:
-        error_type = 'FP'
-        labels_str = " and ".join(wrongly_found_vulns)
-        hints_str = " ".join([HINT_MAPPING_V6[label][f'fp_{hint_level}'] for label in wrongly_found_vulns])
-
-    elif missed_vulns:
-        error_type = 'FN'
-
-        all_ground_truth_vulns = [k for k, v in ground_truth.items() if v == "yes"]
-        labels_str = " and ".join(all_ground_truth_vulns)
-        hints_str = " ".join([HINT_MAPPING_V6[label][f'fn_{hint_level}'] for label in all_ground_truth_vulns])
-
-    else:
-        error_type = 'FN'
-        all_vulns = [k for k, v in ground_truth.items() if v == "yes"]
-        if all_vulns:
-            labels_str = " and ".join(all_vulns)
-            hints_str = " ".join([HINT_MAPPING_V6[label][f'fn_{hint_level}'] for label in all_vulns])
-        else:
-            error_type = 'FP'
-            labels_str = "a potential"
-            hints_str = "Please re-examine the code to confirm why it is SAFE from all vulnerabilities. Focus on finding security best practices."
-
-    return error_type, labels_str, hints_str
+    ground_truth = validate_labels(ground_truth)
+    prediction = validate_labels(prediction)
+    missed = [k for k in LABELS if ground_truth[k] == 'yes' and prediction[k] == 'no']
+    false_alarms = [k for k in LABELS if ground_truth[k] == 'no' and prediction[k] == 'yes']
+    # Include both kinds of error when a multi-label prediction has FP and FN together.
+    hints = [HINT_MAPPING_V6[k][f'fp_{hint_level}'] for k in false_alarms]
+    hints += [HINT_MAPPING_V6[k][f'fn_{hint_level}'] for k in missed]
+    if false_alarms:
+        return 'FP', ' and '.join(false_alarms), ' '.join(hints)
+    positive = [k for k in LABELS if ground_truth[k] == 'yes']
+    return 'FN', ' and '.join(positive), ' '.join(hints)
 
 
-def process_snippet(detector, code_snippet, file_name, ground_truth):
-    print(f"\n--- Processing: {file_name} (Ground Truth: {json.dumps(ground_truth)}) ---")
+class SampleBuildError(RuntimeError):
+    def __init__(self, message, audit):
+        super().__init__(message)
+        self.audit = audit
 
-    final_classification, quality_tag = None, "high_quality"
-    conversation_history = []
 
-    print(f"  - Attempt 1 (Initial Judgement)...")
-    result, response_msg = detector.detect(MULTI_LABEL_DETECTION_PROMPT.format(code_snippet=code_snippet),
-                                           conversation_history=None)
-    if response_msg:
-        conversation_history.append(
-            {'role': 'user', 'content': MULTI_LABEL_DETECTION_PROMPT.format(code_snippet=code_snippet)})
-        conversation_history.append(response_msg)
+def process_snippet(detector, code_snippet, file_name, ground_truth, *, encoder=None,
+                    rethink_limit=RETHINK_LIMIT):
+    """Return all patterns for a sample, or fail atomically (never a partial label set)."""
+    ground_truth = validate_labels(ground_truth)
+    if type(rethink_limit) is not int or rethink_limit < 0:
+        raise ValueError('Rethink limit must be a nonnegative integer')
+    encoder = encoder or CodeBERTEncoder()
+    code = encoder.prepare_code(code_snippet)
+    audit = {'sample_id': file_name, 'judgments': [], 'forced_alignment': False,
+             'ground_truth': ground_truth, 'distillation_completed': []}
+    history = []
 
-    if result and is_prediction_correct(result, ground_truth):
-        print("  - LLM prediction is CORRECT.")
-        final_classification = ground_truth
-    else:
-        print(f"  - LLM prediction is INCORRECT. Predicted: {json.dumps(result)}. Starting rethink...")
-        for i in range(RETHINK_LIMIT):
-            attempt_num, prompt = i + 2, ""
-            hint_level = 'soft' if i == 0 else 'hard'
+    def judge(prompt, stage):
+        result, message = detector.detect(prompt, conversation_history=history,
+                                          validator=validate_labels)
+        result = validate_labels(result)
+        history.extend([{'role': 'user', 'content': prompt}, message])
+        audit['judgments'].append({'stage': stage, 'prediction': result})
+        return result
 
-            error_type, labels_str, hints_str = determine_error_and_generate_hints(ground_truth, result, hint_level)
-
-            if error_type == 'FP':
-                template = SOFT_RETHINK_FP_TEMPLATE if hint_level == 'soft' else HARD_RETHINK_FP_TEMPLATE
-                print(f"  - Attempt {attempt_num} ({hint_level.capitalize()} Rethink for FP)...")
-                prompt = template.format(code_snippet=code_snippet, possible_labels_str=labels_str,
-                                         specific_hint_str=hints_str)
-            else:
-                template = SOFT_RETHINK_FN_TEMPLATE if hint_level == 'soft' else HARD_RETHINK_FN_TEMPLATE
-                print(f"  - Attempt {attempt_num} ({hint_level.capitalize()} Rethink for FN)...")
-                prompt = template.format(code_snippet=code_snippet, possible_labels_str=labels_str,
-                                         specific_hint_str=hints_str)
-
-            result, response_msg = detector.detect(prompt, conversation_history=conversation_history)
-            if response_msg:
-                conversation_history.append({'role': 'user', 'content': prompt})
-                conversation_history.append(response_msg)
-
-            if result and is_prediction_correct(result, ground_truth):
-                print("  - LLM prediction is CORRECT after rethink.")
-                final_classification = ground_truth
+    try:
+        result = judge(MULTI_LABEL_DETECTION_PROMPT.format(code_snippet=code), 'initial')
+        for index in range(rethink_limit):
+            if result == ground_truth:
                 break
-            else:
-                print(f"  - LLM prediction still INCORRECT. Predicted: {json.dumps(result)}")
-            sleep(5)
-
-    if final_classification is None:
-        print(f"  - LLM failed after {RETHINK_LIMIT} retries. Forcing label...")
-        quality_tag, final_classification = "low_quality", ground_truth
-
-    db_entries = []
-    vulnerable_labels = [label for label, is_vuln in final_classification.items() if is_vuln == "yes"]
-
-    if not vulnerable_labels:
-        print(f"  - Distilling pattern (Type: Safe, Quality: {quality_tag})...")
-        distilled_knowledge, _ = detector.detect(FORCED_SAFE_DISTILLATION_PROMPT.format(code_snippet=code_snippet))
-        if distilled_knowledge and distilled_knowledge.get("safety_pattern_description"):
-            desc = distilled_knowledge["safety_pattern_description"]
-            db_entries.append({"source_file": file_name, "ground_truth": "none", "quality_tag": quality_tag,
-                               "distilled_knowledge": distilled_knowledge,
-                               "pattern_embedding": get_embedding_for_single_text(desc).tolist(),
-                               "code_embedding": get_embedding_for_single_text(code_snippet).tolist()})
-    else:
-        for vuln_name in vulnerable_labels:
-            print(f"  - Distilling pattern (Type: {vuln_name}, Quality: {quality_tag})...")
-            distilled_knowledge, _ = detector.detect(
-                FORCED_VULNERABLE_DISTILLATION_TEMPLATE.format(vulnerability_name=vuln_name, code_snippet=code_snippet))
-            if distilled_knowledge and distilled_knowledge.get("vulnerability_pattern_description"):
-                desc = distilled_knowledge["vulnerability_pattern_description"]
-                db_entries.append({"source_file": file_name, "ground_truth": vuln_name, "quality_tag": quality_tag,
-                                   "distilled_knowledge": distilled_knowledge,
-                                   "pattern_embedding": get_embedding_for_single_text(desc).tolist(),
-                                   "code_embedding": get_embedding_for_single_text(code_snippet).tolist()})
-
-    if not db_entries:
-        print("  - ERROR: Failed to distill any valid knowledge. Skipping this file.")
-        return None
-
-    return db_entries
+            level = 'soft' if index == 0 else 'hard'
+            error, labels, hints = determine_error_and_generate_hints(ground_truth, result, level)
+            template = globals()[f'{level.upper()}_RETHINK_{error}_TEMPLATE']
+            result = judge(template.format(code_snippet=code, possible_labels_str=labels,
+                                            specific_hint_str=hints), level)
+        audit['forced_alignment'] = result != ground_truth
+        targets = [k for k in LABELS if ground_truth[k] == 'yes'] or ['none']
+        knowledge_items = []
+        for target in targets:
+            prompt = (FORCED_SAFE_DISTILLATION_PROMPT if target == 'none'
+                      else FORCED_VULNERABLE_DISTILLATION_TEMPLATE)
+            knowledge, _ = detector.detect(prompt.format(code_snippet=code, vulnerability_name=target),
+                                           validator=lambda value: pattern_description(value, target))
+            description = pattern_description(knowledge, target)
+            knowledge_items.append((target, knowledge, description))
+            audit['distillation_completed'].append(target)
+        code_vector = validate_vector(encoder.embed(code))
+        entries = []
+        for target, knowledge, description in knowledge_items:
+            entries.append({'sample_id': file_name, 'source_file': file_name,
+                            'source_code': code, 'source_sha256': source_hash(code),
+                            'labels': ground_truth.copy(), 'ground_truth': target,
+                            'quality_tag': 'low_quality' if audit['forced_alignment'] else 'high_quality',
+                            'distilled_knowledge': knowledge,
+                            'code_embedding': code_vector,
+                            'pattern_embedding': validate_vector(encoder.embed(description))})
+        return {'entries': entries, 'audit': audit}
+    except Exception as error:
+        raise SampleBuildError(str(error), audit) from error
 
 
-def main():
-    detector = Detector('')
-    vulnerability_database = []
-    for folder_suffix, ground_truth in CORPUS_CONFIG.items():
-        folder_path = os.path.join(CORPUS_BASE_DIR, folder_suffix)
-        print(f"\n[PHASE] Processing Folder: {folder_path}")
-        if not os.path.exists(folder_path):
-            print(f"  - WARNING: Folder not found, skipping: {folder_path}")
-            continue
-        for filename in os.listdir(folder_path):
-            if filename.endswith('.sol'):
-                file_path = os.path.join(folder_path, filename)
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    code = f.read()
-                db_entries = process_snippet(detector, code, filename, ground_truth)
-                if db_entries:
-                    vulnerability_database.extend(db_entries)
-    with open(OUTPUT_DB_PATH, 'w', encoding='utf-8') as f:
-        json.dump(vulnerability_database, f, indent=2)
-    print(f"savein: {OUTPUT_DB_PATH}")
+def build_database(samples, detector, encoder, output, rethink_limit=RETHINK_LIMIT):
+    # A checkpoint is explicitly incomplete until every source sample succeeds.
+    database = {'schema_version': SCHEMA_VERSION, 'status': 'building',
+                'metadata': {'rethink_limit': rethink_limit, 'labels': list(LABELS)},
+                'entries': [], 'audits': [], 'failures': []}
+    for sample in samples:
+        try:
+            result = process_snippet(detector, sample['path'].read_text(encoding='utf-8'),
+                                     sample['sample_id'], sample['ground_truth'], encoder=encoder,
+                                     rethink_limit=rethink_limit)
+            database['entries'].extend(result['entries'])
+            database['audits'].append(result['audit'])
+        except Exception as error:
+            failure = {'sample_id': sample['sample_id'], 'error': str(error)}
+            if isinstance(error, SampleBuildError):
+                failure['audit'] = error.audit
+            database['failures'].append(failure)
+        database['metadata']['llm'] = detector.metadata
+        write_json(output, database)
+    if database['entries']:
+        database['metadata']['embedding'] = encoder.identity
+    forced = sum(a['forced_alignment'] for a in database['audits'])
+    database['summary'] = {'requested_samples': len(samples),
+                           'complete_samples': len(database['audits']),
+                           'failed_samples': len(database['failures']),
+                           'forced_alignment_complete_samples': forced,
+                           'forced_alignment_rate_complete_samples':
+                           forced / len(database['audits']) if database['audits'] else None}
+    database['status'] = 'incomplete' if database['failures'] or not database['entries'] else 'complete'
+    write_json(output, database)
+    return database
 
 
-if __name__ == "__main__":
-    main()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--corpus', required=True, help='Directory of prepared function-level snippets')
+    parser.add_argument('--manifest', help='JSON list of relative path and three-label objects')
+    parser.add_argument('--output', required=True, help='Output SRSP-KB JSON path')
+    parser.add_argument('--rethink-limit', type=int, default=RETHINK_LIMIT)
+    parser.add_argument('--provider', choices=['qwen', 'deepseek'])
+    parser.add_argument('--model')
+    parser.add_argument('--codebert')
+    parser.add_argument('--revision')
+    parser.add_argument('--local-files-only', action='store_true')
+    args = parser.parse_args(argv)
+    if args.rethink_limit < 0:
+        parser.error('--rethink-limit must be nonnegative')
+    samples = read_samples(args.corpus, args.manifest)
+    forbidden = {s['path'] for s in samples}
+    if args.manifest:
+        forbidden.add(Path(args.manifest).resolve())
+    if Path(args.output).resolve() in forbidden:
+        parser.error('Output must not overwrite an input file')
+    detector = Detector(provider=args.provider, model=args.model)
+    encoder = CodeBERTEncoder(args.codebert, args.revision, args.local_files_only)
+    database = build_database(samples, detector, encoder, args.output, args.rethink_limit)
+    print(database['summary'])
+    return 0 if database['status'] == 'complete' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

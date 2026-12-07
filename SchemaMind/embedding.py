@@ -1,88 +1,74 @@
-import json
+"""Lazy CodeBERT encoder shared by offline construction and online retrieval."""
 import os
-import numpy as np
-import torch
-from tqdm import tqdm
-from transformers import BertTokenizer, BertModel, RobertaTokenizer, RobertaModel
-
-def create_name2text(path):
-    name2text = {}
-    files = os.listdir(path)
-    for file in files:
-        filename = file.split('.')[0]
-        filepath = os.path.join(path, file)
-        with open(filepath, 'r', encoding='utf-8') as f:
-            content = f.read()
-            name2text[filename] = content
-
-    with open(os.path.join(path,'name2text.json'), 'w', encoding='utf-8') as f:
-        json.dump(name2text, f, ensure_ascii=False, indent=4)
-
-    return True
+from utils.contracts import EMBEDDING_SIZE, MAX_CODE_TOKENS, strip_comments, validate_vector
 
 
+class CodeBERTEncoder:
+    def __init__(self, model_name=None, revision=None, local_files_only=False):
+        self.model_name = model_name or os.getenv('SCHEMAMIND_CODEBERT', 'microsoft/codebert-base')
+        self.revision = revision or os.getenv('SCHEMAMIND_CODEBERT_REVISION', 'main')
+        self.local_files_only = local_files_only
+        self._tokenizer = self._model = self._torch = self._device = None
 
-device=torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-modelname = r"modelcache/codebertbase"
+    def _load_tokenizer(self):
+        if self._tokenizer is None:
+            from transformers import RobertaTokenizer
+            self._tokenizer = RobertaTokenizer.from_pretrained(
+                self.model_name, revision=self.revision, local_files_only=self.local_files_only)
+        return self._tokenizer
 
-try:
-    tokenizer = RobertaTokenizer.from_pretrained(modelname, local_files_only=True)
-    model = RobertaModel.from_pretrained(modelname, local_files_only=True)
+    def _check_length(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError('Cannot encode empty text')
+        ids = self._load_tokenizer().encode(text, add_special_tokens=False, truncation=False)
+        if len(ids) > MAX_CODE_TOKENS:
+            raise ValueError(f'Snippet/text has {len(ids)} content tokens; limit is 510. '
+                             'Supply a prepared function-level snippet; code is never silently truncated.')
 
-model.to(device)
-model.eval()
+    def prepare_code(self, code):
+        cleaned = strip_comments(code)
+        self._check_length(cleaned)
+        return cleaned
+
+    def _load_model(self):
+        if self._model is None:
+            import torch
+            from transformers import RobertaModel
+            self._torch = torch
+            self._device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            self._model = RobertaModel.from_pretrained(
+                self.model_name, revision=self.revision, local_files_only=self.local_files_only)
+            if self._model.config.hidden_size != EMBEDDING_SIZE:
+                raise ValueError('The paper requires a 768-dimensional CodeBERT model')
+            self._model.to(self._device)
+            self._model.eval()
+
+    @property
+    def identity(self):
+        self._load_model()
+        return {'model': self.model_name,
+                'revision': getattr(self._model.config, '_commit_hash', None) or self.revision,
+                'dimension': EMBEDDING_SIZE, 'pooling': 'attention-mask-mean-last-hidden-state',
+                'content_token_limit': MAX_CODE_TOKENS, 'special_tokens': 2,
+                'preprocessing': 'strip-comments-preserve-strings-v1'}
+
+    def embed(self, text):
+        self._check_length(text)
+        self._load_model()
+        inputs = self._tokenizer(text, return_tensors='pt', truncation=False).to(self._device)
+        with self._torch.no_grad():
+            hidden = self._model(**inputs).last_hidden_state
+            mask = inputs['attention_mask'].unsqueeze(-1).to(hidden.dtype)
+            vector = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+        return validate_vector(vector[0].cpu().tolist())
 
 
-def create_text_vector(name2text=None,output_path=None):
-    feature_features_dict= {}
-    for nt in tqdm(name2text):
-        text=name2text[nt]
-        inputs = tokenizer(text, padding=True, truncation=True, return_tensors="pt")
-        if inputs['input_ids'].shape[1] > 512:
-            inputs['input_ids'] = inputs['input_ids'][:, :512]
-            inputs['attention_mask'] = inputs['attention_mask'][:, :512]
-        inputs=inputs.to(device)
-        with torch.no_grad():
-            outputs = model(**inputs)
-        hidden_states = (outputs.last_hidden_state).cpu()
-        avg_vector = torch.mean(hidden_states, dim=1).squeeze().numpy()
-        feature_features_dict[nt]=avg_vector
-    if output_path is not None:
-        np.save(output_path, feature_features_dict)
+_default_encoder = None
 
 
-def get_embedding_for_single_text(text: str):
-    if not isinstance(text, str) or not text:
-        print("Warning: Input to get_embedding_for_single_text is not a valid string.")
-        return np.zeros(model.config.hidden_size)  
-    inputs = tokenizer(text, padding=True, truncation=True, return_tensors="pt", max_length=510)
-    inputs = inputs.to(device)
-
-    with torch.no_grad():
-        outputs = model(**inputs)
-
-    hidden_states = (outputs.last_hidden_state).cpu()
-    avg_vector = torch.mean(hidden_states, dim=1).squeeze().numpy()
-
-    return avg_vector
-
-
-def cosine_similarity(vector1, vector2):
-    dot_product = np.dot(vector1, vector2)
-    norm1 = np.linalg.norm(vector1)
-    norm2 = np.linalg.norm(vector2)
-    similarity = dot_product / (norm1 * norm2)
-    return similarity
-
-def query(query_text, feature_vectors, feature_names, num=64):
-    inputs = tokenizer(query_text, padding=True, truncation=True, return_tensors="pt",max_length=512)
-    inputs = inputs.to(device)
-    with torch.no_grad():
-        outputs = model(**inputs)
-    query_vector = torch.mean((outputs.last_hidden_state).cpu(), dim=1).squeeze().numpy()
-    similarities = []
-    for i in range(len(feature_vectors)):
-        similarity = cosine_similarity(query_vector, feature_vectors[i])
-        similarities.append((similarity, feature_names[i]))
-    similarities.sort(reverse=True)
-    return similarities[:num]
+def get_embedding_for_single_text(text):
+    """Compatibility helper; returns a 768-dimensional list, without eager loading."""
+    global _default_encoder
+    if _default_encoder is None:
+        _default_encoder = CodeBERTEncoder()
+    return _default_encoder.embed(text)
