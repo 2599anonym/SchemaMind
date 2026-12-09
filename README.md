@@ -16,33 +16,31 @@ This repository currently provides the core code, the online supplementary appen
 
 ```text
 SchemaMind/
-├── dataset/
-│   ├── .gitkeep
-│   └── benign.zip
-├── utils/
-│   ├── .gitkeep
-│   └── tools_session.py
-├── .gitkeep
-├── build_pattern_database.py
-├── embedding.py
-├── query_with_pattern.py
+├── SchemaMind/
+│   ├── dataset/
+│   │   └── benign.zip
+│   ├── utils/
+│   │   ├── contracts.py
+│   │   ├── corpus.py
+│   │   └── tools_session.py
+│   ├── build_pattern_database.py
+│   ├── embedding.py
+│   └── query_with_pattern.py
+├── .gitignore
 ├── Appendix.pdf
-└── README.md
+├── README.md
+└── requirements.txt
 ```
 
 ### Main Files
 
-- **`build_pattern_database.py`**  
-  Builds the static reusable structure-semantic pattern knowledge base (SRSP-KB).
+- **`SchemaMind/build_pattern_database.py`**: Builds the static reusable structure-semantic pattern knowledge base (SRSP-KB).
 
-- **`embedding.py`**  
-  Generates vector representations for code snippets and pattern descriptions.
+- **`SchemaMind/embedding.py`**: Generates vector representations for code snippets and pattern descriptions.
 
-- **`query_with_pattern.py`**  
-  Supports retrieval and inference using the hybrid structure-semantic matching pipeline.
+- **`SchemaMind/query_with_pattern.py`**: Supports retrieval and inference using the hybrid structure-semantic matching pipeline.
 
-- **`utils/tools_session.py`**  
-  Utility functions used by the pipeline.
+- **`SchemaMind/utils/`**: Label and pattern validation (`contracts.py`), input loading (`corpus.py`), and LLM API access (`tools_session.py`).
 
 ## Supplementary Material
 
@@ -63,7 +61,7 @@ The evaluation of **SchemaMind** relies on three primary data components. Due to
 
 - **Self-generated benign samples (available in this repository)**  
   To improve benchmark complexity and reduce label leakage, we replaced simplistic benign samples in SolidiFI with **1,619 high-quality, non-trivial benign samples**.  
-  Location: [`dataset/benign.zip`](./dataset/benign.zip)
+  Location: [`SchemaMind/dataset/benign.zip`](./SchemaMind/dataset/benign.zip)
 
 - **Vulnerable samples (source corpus)**  
   The smart contract corpus used for constructing the **SRSP-KB** is derived from the work of *Qian et al.*  
@@ -93,6 +91,81 @@ At a high level, reproducing the evaluation pipeline involves:
 5. running hybrid retrieval and final LLM-based inference
 
 For prompt details, benchmark composition, and extended experimental results, please refer to **Appendix.pdf**.
+
+### Input preparation
+
+Both entry points expect prepared function-level Solidity snippets in `.sol` files. Segment contracts before supplying them to the pipeline. Comments are removed in memory, and each snippet must then fit within 510 CodeBERT content tokens, excluding special tokens. Longer snippets are rejected; the scripts do not split or truncate them automatically.
+
+Use a JSON manifest to assign labels explicitly, including multiple vulnerabilities per snippet:
+
+```json
+[
+  {
+    "path": "snippets/example.sol",
+    "labels": {
+      "Reentrancy": "yes",
+      "Timestamp Dependency": "no",
+      "Integer Overflow/Underflow": "yes"
+    }
+  }
+]
+```
+
+Each `path` is relative to the directory passed as `--corpus` or `--test-set`. Each `labels` object must contain exactly the three keys above, with string values `"yes"` or `"no"`; all three set to `"no"` denotes a safe snippet. The `--manifest` argument itself is a file path relative to the working directory, or an absolute path.
+
+Without a manifest, labels are inferred from these subdirectories of the supplied input directory:
+
+- **Source corpus:** `positive/single_RE`, `positive/single_TP`, `positive/single_OF`, `positive/multi_RE_TP`, `positive/multi_RE_OF`, `positive/multi_TP_OF`, `positive/multi_RE_TP_OF`, and `negative/none`.
+- **Evaluation set:** `RE`, `TP`, `OF`, and `None`. Use a manifest for multi-label evaluation samples.
+
+Here, `RE`, `TP`, and `OF` refer to Reentrancy, Timestamp Dependency, and Integer Overflow/Underflow, respectively. The benign archive contains a `None/` directory; function-level preparation is still required for inputs to the pipeline.
+
+### Setup and API configuration
+
+Run the following commands from the repository root, which contains `README.md` and `requirements.txt`:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Set the API key for the provider you intend to use:
+
+| Provider argument | API key environment variable |
+| --- | --- |
+| `--provider qwen` (default) | `DASHSCOPE_API_KEY` |
+| `--provider deepseek` | `DEEPSEEK_API_KEY` |
+
+For example, configure Qwen with `export DASHSCOPE_API_KEY="your-api-key"`. The model can be selected with `--model` or `SCHEMAMIND_MODEL`; `SCHEMAMIND_API_BASE` overrides the API base URL, without the `/chat/completions` suffix.
+
+### Build the knowledge base and run inference
+
+Replace the input and manifest paths below with your prepared data. Building the knowledge base performs PHCM, pattern distillation, and both code and pattern embedding in one command:
+
+```bash
+python SchemaMind/build_pattern_database.py \
+  --corpus /path/to/prepared-corpus \
+  --manifest /path/to/corpus-manifest.json \
+  --output /path/to/output/srsp-kb.json \
+  --provider qwen
+```
+
+Use the resulting knowledge base for retrieval and inference:
+
+```bash
+python SchemaMind/query_with_pattern.py \
+  --test-set /path/to/prepared-test-set \
+  --manifest /path/to/test-manifest.json \
+  --db /path/to/output/srsp-kb.json \
+  --output /path/to/output/predictions.json \
+  --provider qwen \
+  --k 4 --alpha 0.7 --beta 0.3
+```
+
+Omit `--manifest` when using the directory layouts above. The defaults are four rethinking attempts after the initial judgment, `K=4`, and retrieval weights `0.7/0.3`. For zero-shot inference, use `--k 0` and omit `--db`; the tokenizer is still used to check input length.
+
+Both entry points accept `--codebert` and `--revision`. Use the same encoder checkpoint and settings for construction and retrieval; the query checks them against the metadata stored in the knowledge base. `--local-files-only` restricts loading to local or cached encoder resources.
 
 ## Notes
 
